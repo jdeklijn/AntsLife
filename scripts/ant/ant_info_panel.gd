@@ -10,7 +10,7 @@ const ANT_MODEL := preload("res://assets/characters/ants/player_ant/ant_v4.glb")
 const ANT_MODEL_ANIMATION := preload("res://scripts/ant/ant_model_animation.gd")
 
 # Emitted when the card's size or resting place changes, so a panel stacked under it
-# (the future "select room" panel) can follow along.
+# (the room cards) can follow along.
 signal stack_changed(panel_rect: Rect2, stack_top: float)
 
 @export var panel_width: float = 200.0
@@ -57,6 +57,8 @@ var _tween: Tween
 var _fitted_height: float = -1.0
 
 func _ready() -> void:
+	# The room panel on the right stacks under this card, so it can find us by group
+	add_to_group("ant_info_panel")
 	_build()
 	Events.ant_selected.connect(_on_ant_selected)
 	Events.ant_deselected.connect(_on_ant_deselected)

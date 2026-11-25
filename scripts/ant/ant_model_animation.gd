@@ -25,6 +25,8 @@ extends Node
 @export var walk_speed: float = 4.5
 # How quickly the ant fades between standing still and walking
 @export var walk_blend_speed: float = 5.0
+# How quickly the ant fades into and out of the climbing pose
+@export var climb_blend_speed: float = 7.0
 
 # Every body part the motions use, with the names a model may give it (first match wins).
 # No part may claim a joint another part already took, which is what makes the two
@@ -73,6 +75,8 @@ var _joints: Dictionary = {}
 var _time: float = 0.0
 var _walk: float = 0.0
 var _walk_target: float = 0.0
+var _climb: float = 0.0
+var _climb_target: float = 0.0
 var _action: String = ""
 
 func _ready() -> void:
@@ -110,6 +114,14 @@ func set_walking(walking: bool) -> void:
 
 func is_walking() -> bool:
 	return _walk_target > 0.0
+
+# Called while the ant goes up or down along a wall. The pose fades in, so changing to a
+# ladder later is only a matter of the same flag.
+func set_climbing(climbing: bool) -> void:
+	_climb_target = 1.0 if climbing else 0.0
+
+func is_climbing() -> bool:
+	return _climb_target > 0.0
 
 # For use without an Ant3D above this node (the previews, for example)
 func set_action(action: String) -> void:
@@ -207,10 +219,13 @@ func _find_part_node(root: Node3D, part_name: String) -> Node3D:
 func _process(delta: float) -> void:
 	_time += delta * idle_speed
 	_walk = move_toward(_walk, _walk_target, walk_blend_speed * delta)
+	_climb = move_toward(_climb, _climb_target, climb_blend_speed * delta)
 
 	_idle_motion()
 	if _walk > 0.001:
 		_walk_motion(_walk)
+	if _climb > 0.001:
+		_climb_motion(_climb)
 	match _current_action():
 		"dig":
 			_dig_motion()
@@ -261,6 +276,26 @@ func _walk_motion(blend: float) -> void:
 	_rotate("abdomen", AXIS_Z, 0.04 * sin(p))
 	_rotate("antenna_left", AXIS_Y, 0.08 * sin(p * 0.5))
 	_rotate("antenna_right", AXIS_Y, 0.08 * sin(p * 0.5 + 1.1))
+
+# Climbing a wall: the body tilts toward the wall, the head reaches up and the legs
+# scramble for the next hold. The same motion fits a ladder later on.
+func _climb_motion(blend: float) -> void:
+	var p := _time * 11.0
+	_rotate("chest", AXIS_X, -0.16 * blend)
+	_rotate("waist", AXIS_X, -0.06 * blend)
+	_rotate("head", AXIS_X, -0.14 * blend)
+	_rotate("head", AXIS_Y, 0.08 * sin(p * 0.45) * blend)
+	_rotate("front_left_upper_leg", AXIS_X, (-0.62 + 0.30 * sin(p)) * blend)
+	_rotate("front_right_upper_leg", AXIS_X, (-0.62 + 0.30 * sin(p + PI)) * blend)
+	_rotate("back_left_upper_leg", AXIS_X, (-0.30 + 0.34 * sin(p + PI)) * blend)
+	_rotate("back_right_upper_leg", AXIS_X, (-0.30 + 0.34 * sin(p)) * blend)
+	_rotate("front_left_lower_leg", AXIS_X, (0.40 + 0.18 * sin(p + 0.5)) * blend)
+	_rotate("front_right_lower_leg", AXIS_X, (0.40 + 0.18 * sin(p + PI + 0.5)) * blend)
+	_rotate("back_left_lower_leg", AXIS_X, (0.24 + 0.16 * sin(p + PI)) * blend)
+	_rotate("back_right_lower_leg", AXIS_X, (0.24 + 0.16 * sin(p)) * blend)
+	_rotate("abdomen", AXIS_X, 0.06 * sin(p) * blend)
+	_rotate("antenna_left", AXIS_Y, 0.10 * sin(p * 0.5) * blend)
+	_rotate("antenna_right", AXIS_Y, 0.10 * sin(p * 0.5 + 1.1) * blend)
 
 # One leg of the walk cycle. The hip sweeps from the back of the step (phase 0) through the
 # air to the front (phase PI) and back along the ground, while the knee only bends during

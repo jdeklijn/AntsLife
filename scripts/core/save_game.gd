@@ -1,9 +1,9 @@
 extends Node
 
-# Stores the dug-out level and the colony stockpile, so a hole stays a hole after a
-# restart. The level is saved as its whole cell grid: one byte per cell, exactly the data
-# the level view draws. There is no separate list of dug blocks that could get out of
-# sync with the terrain.
+# Stores the dug-out level, the colony stockpile and the ant table, so a hole stays a hole
+# and an ant keeps its needs after a restart. The level is saved as its whole cell grid: one
+# byte per cell, exactly the data the level view draws. There is no separate list of dug
+# blocks that could get out of sync with the terrain.
 #
 # Saving happens shortly after every change (so a drag of twenty blocks is written once)
 # and immediately from the Save button. The file is written next to the old one first and
@@ -44,7 +44,9 @@ func save_now() -> bool:
 		"surface_y": level.surface_y,
 		"cells": level.cells,
 		"forbidden": level.forbidden_cells,
+		"dumps": level.dump_counts,
 		"resources": Colony.to_dict(),
+		"ants": Ants.to_dict() if is_instance_valid(Ants) else [],
 	}
 	var directory := ProjectSettings.globalize_path(SAVE_DIR)
 	if not DirAccess.dir_exists_absolute(directory):
@@ -97,9 +99,16 @@ func load_level() -> LevelData:
 	var forbidden = saved_data.get("forbidden")
 	if forbidden is PackedByteArray and forbidden.size() == expected:
 		level.forbidden_cells = forbidden
+	# How full every dump site was, so the piles come back with the terrain
+	var dumps = saved_data.get("dumps")
+	if dumps is Dictionary:
+		level.dump_counts = dumps
 	var resources = saved_data.get("resources")
 	if resources is Dictionary:
 		Colony.from_dict(resources)
+	# The ants keep their rows; ants that register after this pick theirs up
+	if is_instance_valid(Ants):
+		Ants.from_dict(saved_data.get("ants"))
 	return level
 
 func delete_save() -> void:

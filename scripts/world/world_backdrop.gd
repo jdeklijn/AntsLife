@@ -22,6 +22,8 @@ const DEFAULT_GRANITE := preload("res://assets/world/textures/granite.png")
 # the level line up at their edge.
 @export var ground_tiles_per_unit: float = 0.5
 @export var ground_tint: Color = Color(1.0, 1.0, 1.0)
+# What stays of the plain where it hides the field from the camera: 0.05 = 95% see-through
+@export_range(0.0, 1.0, 0.01) var window_alpha: float = 0.05
 
 @export_group("Sky")
 @export var sky_top_color: Color = Color(0.36, 0.58, 0.88)
@@ -66,6 +68,14 @@ const DEFAULT_GRANITE := preload("res://assets/world/textures/granite.png")
 # The horizon of the sky turns orange along with the low sun
 @export var sunset_sky_horizon_color: Color = Color(0.98, 0.62, 0.34)
 
+@export_group("Underground")
+# Granite roof under the grass. It is only drawn from below, so above ground you never
+# see it, but under ground it hides the sky and reads as the underside of the rock.
+@export var rock_texture: Texture2D = DEFAULT_GRANITE
+@export var ceiling_tint: Color = Color(0.92, 0.93, 0.98)
+# How far the rock roof sits below the grass surface
+@export var ceiling_offset: float = 0.05
+
 # Rock around the field itself is drawn by the level view: one flat cross-section in the
 # cut plane, so the underground stays a 2D field instead of a cavern with a horizon.
 # The plain above it is a plane: it hides the side of the field from a camera above the
@@ -85,6 +95,8 @@ uniform vec4 tint : source_color = vec4(1.0);
 // The block the level occupies: x0, y0, z0 and x1, y1, z1
 uniform vec3 level_min = vec3(0.0);
 uniform vec3 level_max = vec3(0.0);
+// Where the camera is. Godot gives this only to shaders that know it, so it is handed in.
+uniform vec3 camera_pos = vec3(0.0);
 // What stays of the plain over that window: 0.05 = 95% see-through
 uniform float window_alpha = 0.05;
 
@@ -97,7 +109,7 @@ void vertex() {
 // True when the line of sight through this point runs into the level. The ray starts a
 // hair past the point, on the far side of the plain, and must enter the box from outside.
 bool sees_level(vec3 point) {
-	vec3 ray = point - CAMERA_POSITION_WORLD;
+	vec3 ray = point - camera_pos;
 	vec3 start = point + normalize(ray) * 0.001;
 	vec3 dir = ray + vec3(1e-6);
 	vec3 a = (level_min - start) / dir;
@@ -138,17 +150,22 @@ func _ready() -> void:
 	_surface = height
 	_build_environment()
 	_build_ground(height)
+	_build_ceiling(height)
 	_collect_lights()
 
-# Above the grass the plain is visible and below it cannot be seen at all, being a plane
-# seen from underneath. Hide it under the camera, so a huge plane is not submitted to the
-# renderer for nothing and the field is not framed by the plain from below.
+# Above the grass the plain is visible and the rock roof is not; below it is the other way
+# round. Hide the one that cannot be seen from where the camera is.
 func _process(_delta: float) -> void:
 	var camera := get_viewport().get_camera_3d()
 	if camera == null:
 		return
+	var above := camera.global_position.y >= _surface
 	if _ground != null:
-		_ground.visible = camera.global_position.y >= _surface
+		_ground.visible = above
+	if _ceiling != null:
+		_ceiling.visible = not above
+	if above and _ground_material != null:
+		_ground_material.set_shader_parameter("camera_pos", camera.global_position)
 
 # In this level the grass is the top cell row, so its surface is surface_y + 1
 func _surface_height() -> float:
@@ -208,13 +225,22 @@ func _build_ground(height: float) -> void:
 	else:
 		_add_ground_quad(st, -half, -half, half, half)
 
-	# Unshaded, like the block shader, so the plain matches the grass tiles in brightness
-	var material := StandardMaterial3D.new()
-	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	material.albedo_texture = ground_texture
-	material.albedo_color = ground_tint
-	material.cull_mode = BaseMaterial3D.CULL_BACK
-	material.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	# Unshaded, like the block shader, so the plain matches the grass tiles in brightness.
+	# The shader also opens the see-through window over the line of sight to the field.
+	if _ground_shader == null:
+		_ground_shader = Shader.new()
+		_ground_shader.code = GROUND_SHADER_CODE
+	var material := ShaderMaterial.new()
+	material.shader = _ground_shader
+	material.set_shader_parameter("albedo_texture", ground_texture)
+	material.set_shader_parameter("tint", ground_tint)
+	material.set_shader_parameter("window_alpha", window_alpha)
+	var level := LevelData.find_sibling(self)
+	if level != null:
+		material.set_shader_parameter("level_min",
+			Vector3(0.0, 0.0, float(-level.size.z)))
+		material.set_shader_parameter("level_max",
+			Vector3(float(level.size.x), float(level.surface_y + 1), 0.0))
 
 	var ground := MeshInstance3D.new()
 	ground.name = "Ground"
@@ -250,6 +276,26 @@ func _level_footprint() -> Rect2:
 		return Rect2()
 	return Rect2(Vector2(0.0, float(-level.size.z)),
 		Vector2(float(level.size.x), float(level.size.z)))
+
+# The underside of the ground. The grass plane is single-sided, so from below it is
+# invisible and you would look straight into the sky. This plane is the mirror image
+# of it: drawn only from below, dark rock, so an underground view shows stone overhead.
+func _build_ceiling(height: float) -> void:
+	var plane := PlaneMesh.new()
+	plane.size = Vector2(ground_size, ground_size)
+
+	var material := _rock_material(ceiling_tint)
+	material.uv1_scale = Vector3(ground_size, ground_size, 1.0)
+
+	var ceiling := MeshInstance3D.new()
+	ceiling.name = "GraniteCeiling"
+	ceiling.mesh = plane
+	ceiling.material_override = material
+	ceiling.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	ceiling.position = Vector3(0.0, height - ceiling_offset, 0.0)
+	add_child(ceiling)
+	_ceiling_material = material
+	_ceiling = ceiling
 
 # Remembers the lights around the backdrop, so the night can dim them. The first
 # directional light becomes the sun, which is turned by set_cycle().
@@ -300,7 +346,9 @@ func _apply_lighting(night: float, horizon_glow: float) -> void:
 		_environment.fog_light_color = fog_color.lerp(night_fog_color, night)
 		_environment.fog_density = lerpf(fog_density, night_fog_density, night)
 	if _ground_material != null:
-		_ground_material.albedo_color = ground_tint.lerp(night_ground_tint, night)
+		_ground_material.set_shader_parameter("tint", ground_tint.lerp(night_ground_tint, night))
+	if _ceiling_material != null:
+		_ceiling_material.albedo_color = ceiling_tint.lerp(night_ceiling_tint, night)
 	for entry in _lights:
 		var light := entry["node"] as Light3D
 		if light == null:
@@ -327,3 +375,13 @@ func _update_sun(sun_angle: float, night: float, glow: float) -> void:
 	var energy := lerpf(_sun_day_energy, night_light_energy, night)
 	energy *= lerpf(sun_horizon_energy, 1.0, smoothstep(0.0, sun_glow_height, absf(height)))
 	_sun.light_energy = energy
+
+# Unshaded rock, drawn from the inside only: invisible above ground, dark underground
+func _rock_material(tint: Color) -> StandardMaterial3D:
+	var material := StandardMaterial3D.new()
+	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	material.albedo_texture = rock_texture
+	material.albedo_color = tint
+	material.cull_mode = BaseMaterial3D.CULL_FRONT
+	material.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	return material

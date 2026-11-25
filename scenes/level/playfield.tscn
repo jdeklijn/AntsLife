@@ -24,6 +24,7 @@
 [ext_resource type="Script" uid="uid://hvcbb7iycbo2" path="res://scripts/ui/level_sidebar.gd" id="20_sidebar"]
 [ext_resource type="Script" uid="uid://drdyq7gucv4mk" path="res://scripts/world/grass_field.gd" id="21_grass"]
 [ext_resource type="Script" uid="uid://d088eyl1hhhup" path="res://scripts/level/dig_tool.gd" id="22_dig"]
+[ext_resource type="Script" path="res://scripts/ui/room_panel.gd" id="23_rooms"]
 
 [sub_resource type="BoxMesh" id="BoxMesh_5a21b"]
 
@@ -92,6 +93,10 @@ script = ExtResource("20_sidebar")
 [node name="DigTool" type="CanvasLayer" parent="." unique_id=1631014388]
 layer = 2
 script = ExtResource("22_dig")
+
+[node name="RoomPanel" type="CanvasLayer" parent="." unique_id=1975312468]
+layer = 2
+script = ExtResource("23_rooms")
 
 [connection signal="cycle_changed" from="LevelSidebar" to="MeshInstance3D" method="set_cycle"]
 [connection signal="cycle_changed" from="LevelSidebar" to="MeshInstance3D/Grass" method="set_cycle"]

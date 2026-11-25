@@ -8,7 +8,7 @@ blokkerige grond, laagjes weggraven en mieren die rondlopen en opdrachten uitvoe
 - **3D level**: een blok grond van 20 × 22 × 20 cellen, opgebouwd uit gras- en grondblokken.
 - **Graniet eromheen**: het level ligt in een massa graniet. De blokken die aan de grond grenzen zijn echte 3D-blokken (niet weg te graven). Waar de camera de grond opensnijdt vult een platte steendoorsnede de rest van het beeld met dezelfde graniet, zodat de ondergrond als 2D-speelveld leest en niet als een grot met horizon. De kant waar de camera staat blijft open, zodat je het zand altijd ziet.
 - **Graven in lagen**: met de ogen aan de zijkant schakel je lagen uit, per zijde en per hoek.
-- **Graven met de muis**: klik met de Dig-tool (G) een blok weg; houd de linkermuisknop ingedrukt om een rechte rij of kolom in één keer weg te graven. Elke gedolven cel levert zand op.
+- **Graven en dumpen**: zet de Dig-tool aan met **1**, klik eerst het bronblok (oranje) en daarna de lege dumpplek (blauw). De dichtstbijzijnde mier draagt het blok in **4 ladingen** naar de dumpplek en stort het daar in een zandhoop. Het bronblok wordt een gat, de dumpplek blijft leeg en de hoop groeit per gestort blok (`dirt_pile_1` t/m `dirt_pile_4`). Een hoop neemt **maximaal 4 blokken** op en is daarna vol; de mier loopt om een hoop heen en een blok onder een hoop kan niet weggegraven worden. Elk gestort blok levert **+1 zand en +1 hout** op.
 - **Mijngang-look**: wanden, vloer en plafond van weggegraven cellen krijgen hun eigen wand-, vloer- en plafondtextuur, zodat tunnels en schachten als mijngangen lezen.
 - **Camera**: draaien naar de vier zijden, bovenaanzicht en onderaanzicht, pannen en zoomen.
 - **Mier**: het echte geanimeerde 3D-model, met idle/walk-clips, selectie en een hitbox.

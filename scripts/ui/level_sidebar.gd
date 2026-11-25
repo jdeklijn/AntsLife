@@ -126,6 +126,8 @@ var _ant_yaw: float = -PI * 0.5
 
 func _ready() -> void:
 	layer = 2
+	# The room panel on the right copies the size and place of the resources card
+	add_to_group("level_sidebar")
 	_build()
 	# The colony owns the amounts; the panel only shows them
 	if is_instance_valid(Colony):
@@ -613,6 +615,12 @@ func _layout() -> void:
 	resources_height = minf(resources_height, controls_y - gap - resources_top)
 	_resources_panel.position = Vector2(x, resources_top)
 	_resources_panel.size = Vector2(panel_width, maxf(resources_height, 0.0))
+
+# The card the room panel on the right mirrors: same width, same top edge, same height
+func get_resources_rect() -> Rect2:
+	if _resources_panel == null:
+		return Rect2()
+	return Rect2(_resources_panel.position, _resources_panel.size)
 
 # ---- Day and night ----
 

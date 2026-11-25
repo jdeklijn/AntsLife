@@ -1,11 +1,6 @@
 extends Node
 
-# Temporary: check the view around the field with the rock roof gone.
-
-func shot(name: String) -> void:
-	await get_tree().create_timer(0.5).timeout
-	await RenderingServer.frame_post_draw
-	get_viewport().get_texture().get_image().save_png("res://tools/shot_%s.png" % name)
+# Temporary: check the ant table, the needs ticking and the info card.
 
 func _ready() -> void:
 	var scene: Node = load("res://scenes/level/playfield.tscn").instantiate()
@@ -13,36 +8,34 @@ func _ready() -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
 
-	var view := get_tree().get_first_node_in_group("level_view")
-	view.dig_cells([Vector3i(8, 19, 0), Vector3i(9, 19, 0), Vector3i(10, 19, 0),
-		Vector3i(8, 18, 0), Vector3i(9, 18, 0), Vector3i(10, 18, 0),
-		Vector3i(8, 17, 0), Vector3i(9, 17, 0),
-		Vector3i(10, 18, 1), Vector3i(10, 17, 1), Vector3i(10, 18, 2)])
-	scene.get_node("Camera3D").set_process(false)
+	var ants = Ants.get_ants()
+	print("ants: ", ants.size())
+	if ants.is_empty():
+		get_tree().quit()
+		return
 
-	var cam := Camera3D.new()
-	add_child(cam)
-	cam.fov = 20.0
-	cam.make_current()
+	var ant = ants[0]
+	var row: AntData = ant.get_ant_data()
+	print("registered row: ", Ants.snapshot()[0])
+	# The save writes the rows with store_var, so check that round trip
+	var saved: Array = bytes_to_var(var_to_bytes(Ants.to_dict()))
+	print("save round trip: ", saved)
+	# Six game minutes pass: hunger and thirst fall, sleep need rises
+	row.tick(6.0)
+	print("after 6 min: ", row.to_dict())
+	# A full day rolls the clock over and ages the ant
+	row.tick(18.0)
+	print("after a day: ", row.to_dict())
+	# Sleep takes its sleeptime off again
+	row.tick(5.0)
+	print("after a nap: ", row.to_dict())
+	# The unique number is handed out by the registry
+	for other in ants:
+		print("number ", other.get_ant_data().number, " name ", other.get_ant_name())
 
-	# The game's own start view, before switching to the close-up cameras
-	scene.get_node("Camera3D").make_current()
-	await shot("start")
-	cam.make_current()
-
-	cam.position = Vector3(10.4, 17.8, 51.3)
-	cam.look_at(Vector3(10.4, 17.8, 0.0))
-	await shot("window")
-
-	cam.position = Vector3(10.4, 2.0, 51.3)
-	cam.look_at(Vector3(10.4, 8.0, 0.0))
-	await shot("deep")
-
-	cam.position = Vector3(10.0, -40.0, -10.0)
-	cam.look_at(Vector3(10.0, 0.0, -10.0))
-	await shot("bottom")
-
-	cam.position = Vector3(10.0, 30.0, -10.0)
-	cam.look_at(Vector3(10.0, 0.0, -10.0))
-	await shot("top")
+	ant.select()
+	await get_tree().create_timer(0.6).timeout
+	await RenderingServer.frame_post_draw
+	if DisplayServer.get_name() != "headless":
+		get_viewport().get_texture().get_image().save_png("res://tools/shot_ant_card.png")
 	get_tree().quit()

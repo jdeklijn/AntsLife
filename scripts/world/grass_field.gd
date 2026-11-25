@@ -51,10 +51,19 @@ render_mode unshaded, cull_disabled;
 uniform float wind_strength = 0.1;
 uniform float wind_speed = 1.4;
 uniform vec4 tint : source_color = vec4(1.0);
+// The block the level occupies. A tuft standing over the plain's see-through window is
+// cut away, so it does not hang in the air in front of the side of the field.
+uniform vec3 level_min = vec3(0.0);
+uniform vec3 level_max = vec3(0.0);
+// Where the camera is, handed in by the node because the shader cannot read it itself
+uniform vec3 camera_pos = vec3(0.0);
 
 varying float brightness;
+varying vec3 tuft_base;
 
 void vertex() {
+	// The base of this tuft, before the wind moves its tips
+	tuft_base = MODEL_MATRIX[3].xyz;
 	// INSTANCE_CUSTOM.g is the random wind phase of this tuft, .r its brightness
 	float phase = INSTANCE_CUSTOM.g * 62.83;
 	float t = TIME * wind_speed + phase;
@@ -67,6 +76,20 @@ void vertex() {
 }
 
 void fragment() {
+	if (any(greaterThan(level_max, level_min))) {
+		vec3 ray = tuft_base - camera_pos;
+		vec3 start = tuft_base + normalize(ray) * 0.001;
+		vec3 dir = ray + vec3(1e-6);
+		vec3 a = (level_min - start) / dir;
+		vec3 b = (level_max - start) / dir;
+		vec3 enter_at = min(a, b);
+		vec3 leave_at = max(a, b);
+		float enter = max(max(enter_at.x, enter_at.y), enter_at.z);
+		float leave = min(min(leave_at.x, leave_at.y), leave_at.z);
+		if (enter > 0.0 && leave > enter) {
+			discard;
+		}
+	}
 	ALBEDO = COLOR.rgb * brightness * tint.rgb;
 }
 """
@@ -100,6 +123,14 @@ func _connect_view() -> void:
 	_view.rebuilt.connect(rebuild)
 	rebuild()
 
+# The window test in the shader needs the camera position, which only the node can read
+func _process(_delta: float) -> void:
+	if _material == null:
+		return
+	var camera := get_viewport().get_camera_3d()
+	if camera != null:
+		_material.set_shader_parameter("camera_pos", camera.global_position)
+
 
 # Called by the day/night clock, the same signal the plain and the blocks follow
 func set_cycle(night_amount: float, _sun_angle: float) -> void:
@@ -112,6 +143,7 @@ func set_cycle(night_amount: float, _sun_angle: float) -> void:
 func rebuild() -> void:
 	visible = false
 	multimesh = null
+	_update_window()
 	var spots := _spots()
 	var total := 0
 	for spot: Vector4 in spots:
@@ -146,6 +178,22 @@ func rebuild() -> void:
 			index += 1
 	multimesh = mm
 	visible = true
+
+
+# The plain shader opens a see-through window over the line of sight to the field. Pass
+# the block the level occupies, so the tufts standing on that window are cut away too.
+func _update_window() -> void:
+	if _material == null:
+		return
+	var level: LevelData = null
+	if _view != null:
+		level = _view.get("level")
+	if level == null:
+		return
+	_material.set_shader_parameter("level_min",
+		Vector3(0.0, 0.0, float(-level.size.z)))
+	_material.set_shader_parameter("level_max",
+		Vector3(float(level.size.x), float(level.surface_y + 1), 0.0))
 
 
 # The base position of every tuft cell and how many tufts it gets: the grass on top of

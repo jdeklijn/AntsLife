@@ -169,10 +169,30 @@ void fragment() {
 
 # How far the outline floats in front of a block face, so the depth test keeps it visible
 const OVERLAY_PUSH := 0.003
+# The source and destination of a move an ant is waiting to do
+const MOVE_ORDER_COLOR := Color(0.55, 0.78, 0.35, 0.95)
 
-# The row of blocks the dig tool has selected. Orange, so it stands apart from the pale
-# outline that follows the mouse.
-const DIG_SELECTION_COLOR := Color(1.0, 0.62, 0.18, 0.95)
+# The block the move tool has picked as its source. Orange, so it stands apart from the
+# pale outline that follows the mouse.
+const MOVE_SOURCE_COLOR := Color(1.0, 0.62, 0.18, 0.95)
+# The empty cell where the block will be put. Blue, so source and destination never
+# look like the same kind of selection.
+const MOVE_TARGET_COLOR := Color(0.35, 0.85, 1.0, 0.95)
+
+# The four sand piles, one per block that has been dumped at a site. They are separate
+# models, so a pile grows in shape instead of being stretched.
+const DUMP_PILES := [
+	preload("res://assets/ui/levels/dirtpile/dirt_pile_1.glb"),
+	preload("res://assets/ui/levels/dirtpile/dirt_pile_2.glb"),
+	preload("res://assets/ui/levels/dirtpile/dirt_pile_3.glb"),
+	preload("res://assets/ui/levels/dirtpile/dirt_pile_4.glb"),
+]
+# How far the lowest point of each model sits below its origin, so every pile stands on
+# the bottom of its cell instead of sinking into it or floating above it.
+const DUMP_PILE_BOTTOM := [0.2239169, 0.1982594, 0.3000710, 0.3760144]
+# A fresh dump site shows a small first pile while the first block is still on its way,
+# so the player can see where the loads are going.
+const DUMP_MARKER_SCALE := 0.5
 
 var level: LevelData
 var _shader: Shader  # one shader for all block materials
@@ -180,7 +200,7 @@ var _materials: Array[ShaderMaterial] = []  # all block materials, for the night
 var _tint: Color = Color.WHITE
 var _peeled := {}  # face -> number of switched-off layers, counted from that face inwards
 
-# The cell under the mouse, or NO_CELL when the mouse points at nothing solid. Digging
+# The cell under the mouse, or NO_CELL when the mouse points at nothing solid. Moving
 # and other cell tools can read this without doing their own ray.
 const NO_CELL := Vector3i(-1, -1, -1)
 var hovered_cell: Vector3i = NO_CELL
@@ -198,9 +218,16 @@ var _cursor_shader: Shader
 var _cursor_is_forbidden: bool = false
 var _forbidden_overlay: MeshInstance3D
 var _forbidden_version: int = -1
-# The orange row of blocks the dig tool has selected while the mouse button is held
-var _dig_overlay: MeshInstance3D
-var _dig_preview_active: bool = false
+# The orange source block the move tool has picked
+var _source_overlay: MeshInstance3D
+# The blue outline around the empty cell the block will move to
+var _target_overlay: MeshInstance3D
+var _move_preview_active: bool = false
+# The green outline around blocks and cells that are waiting for an ant to move them
+var _order_overlay: MeshInstance3D
+# The sand pile drawn in every dump site: one node per cell, showing the model that
+# belongs to the number of blocks dumped there
+var _piles: Dictionary = {}  # Vector3i -> Node3D
 # The side of the playfield the camera looks from. The granite there is left out, so the
 # soil stays visible from every view. (0, 0, 0) means nothing is cut away.
 var _granite_cut: Vector3i = Vector3i.ZERO
@@ -218,6 +245,7 @@ func _ready() -> void:
 	_granite_cut = _camera_cut()
 	rebuild()
 	_make_cursor()
+	_restore_piles()
 	# The HUD may not be ready yet, so connect to it a moment later
 	_connect_hud.call_deferred()
 
@@ -240,20 +268,8 @@ func _process(_delta: float) -> void:
 	if cut != _granite_cut:
 		_granite_cut = cut
 		rebuild()
-	_update_grass_visibility()
 	_update_cursor()
 	_update_forbidden()
-
-# The tufts stand up from the grass surface. Seen from below they would hang in the sky
-# over the field, so they only show while the camera is above the surface.
-func _update_grass_visibility() -> void:
-	if level == null:
-		return
-	var grass := get_node_or_null("Grass") as Node3D
-	var camera := get_viewport().get_camera_3d()
-	if grass == null or camera == null:
-		return
-	grass.visible = camera.global_position.y >= float(level.surface_y + 1)
 
 # ---- Cursor around the block under the mouse ----
 
@@ -273,13 +289,30 @@ func _make_cursor() -> void:
 	_forbidden_overlay.visible = false
 	add_child(_forbidden_overlay)
 
-	# The row the dig tool selects while the mouse button is held
-	_dig_overlay = MeshInstance3D.new()
-	_dig_overlay.name = "DigSelection"
-	_dig_overlay.material_override = _make_cursor_material(DIG_SELECTION_COLOR)
-	_dig_overlay.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_dig_overlay.visible = false
-	add_child(_dig_overlay)
+	# The source block the move tool has picked
+	_source_overlay = MeshInstance3D.new()
+	_source_overlay.name = "MoveSource"
+	_source_overlay.material_override = _make_cursor_material(MOVE_SOURCE_COLOR)
+	_source_overlay.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_source_overlay.visible = false
+	add_child(_source_overlay)
+
+	# The empty cell where the picked block will be put
+	_target_overlay = MeshInstance3D.new()
+	_target_overlay.name = "MoveTarget"
+	_target_overlay.material_override = _make_cursor_material(MOVE_TARGET_COLOR)
+	_target_overlay.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_target_overlay.visible = false
+	add_child(_target_overlay)
+
+	# The blocks and cells an ant has been sent to move, so an order stays visible while
+	# it works
+	_order_overlay = MeshInstance3D.new()
+	_order_overlay.name = "MoveOrders"
+	_order_overlay.material_override = _make_cursor_material(MOVE_ORDER_COLOR)
+	_order_overlay.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_order_overlay.visible = false
+	add_child(_order_overlay)
 
 func _make_cursor_material(color: Color) -> ShaderMaterial:
 	if _cursor_shader == null:
@@ -292,12 +325,12 @@ func _make_cursor_material(color: Color) -> ShaderMaterial:
 	return material
 
 # Moves the outline to the block under the mouse. A click on the HUD panels does not
-# count, so the outline only appears over the field itself. While a dig selection is
-# being dragged, the orange row takes over and the pale outline stays out of the way.
+# count, so the outline only appears over the field itself. While the move tool shows a
+# source and a destination, those outlines take over and the pale one stays out of the way.
 func _update_cursor() -> void:
 	if _cursor == null or level == null:
 		return
-	if _dig_preview_active:
+	if _move_preview_active:
 		_cursor.visible = false
 		return
 	var viewport := get_viewport()
@@ -408,12 +441,12 @@ func _past_level(cell: Vector3i, step: Vector3i) -> bool:
 		or (cell.y < low and step.y <= 0) or (cell.y > level.surface_y and step.y >= 0) \
 		or (cell.z < low and step.z <= 0) or (cell.z > high_z and step.z >= 0)
 
-# ---- Digging ----
+# ---- Picking and moving blocks ----
 
 # The first level cell that the ray from the camera through this screen position enters,
 # as { "cell": Vector3i, "normal": Vector3 } where the normal is the face it entered
-# through. An empty dictionary means there is nothing diggable under the mouse: granite
-# and switched-off layers stop the ray without a result, because they cannot be dug.
+# through. An empty dictionary means there is no block under the mouse: granite and
+# switched-off layers stop the ray without a result, because they cannot be moved.
 func ray_hit(camera: Camera3D, mouse: Vector2) -> Dictionary:
 	var origin := camera.project_ray_origin(mouse)
 	var direction := camera.project_ray_normal(mouse)
@@ -481,67 +514,180 @@ func _entry_normal(direction: Vector3) -> Vector3:
 	normal.z = -normal.z
 	return normal
 
-# The plane of the outer surface of one face of a cell, in world space. The dig tool uses
-# it to turn a dragged mouse position into blocks on that same visible face.
-func face_plane(cell: Vector3i, normal: Vector3) -> Plane:
-	var point := Vector3(cell.x, cell.y, -cell.z)
-	if normal.z < -0.5:
-		point.z -= 1.0
-	elif normal.x > 0.5:
-		point.x += 1.0
-	elif normal.y > 0.5:
-		point.y += 1.0
-	return Plane(normal, normal.dot(point))
-
-# The cell on that face under a world point. The coordinate across the face stays at the
-# cell the drag started on, so a selection never jumps to another layer.
-func point_to_cell_on_face(point: Vector3, start: Vector3i, normal: Vector3) -> Vector3i:
-	if absf(normal.z) > 0.5:
-		return Vector3i(floori(point.x), floori(point.y), start.z)
-	if absf(normal.x) > 0.5:
-		return Vector3i(start.x, floori(point.y), floori(-point.z))
-	return Vector3i(floori(point.x), start.y, floori(-point.z))
-
-# Shows the orange outline around the blocks the dig tool has selected
-func show_dig_preview(cells: Array) -> void:
-	if _dig_overlay == null:
+# Shows the block the move tool picked (orange) and the empty cell it will go to (blue).
+# NO_CELL clears one of the two, so the tool can show the source before the destination
+# is under the mouse.
+func show_move_preview(source: Vector3i, destination: Vector3i) -> void:
+	if _source_overlay == null or _target_overlay == null:
 		return
-	var shown := []
-	for cell in cells:
-		if level.get_cell(cell) != LevelData.Cell.EMPTY and not level.is_forbidden(cell) \
-			and not _is_switched_off(cell):
-			shown.append(cell)
-	_dig_overlay.mesh = _build_face_overlay(shown) if not shown.is_empty() else null
-	_dig_overlay.visible = _dig_overlay.mesh != null
-	_dig_preview_active = true
+	var sources := []
+	if level != null and level.get_cell(source) != LevelData.Cell.EMPTY \
+			and not level.is_forbidden(source) and not _is_switched_off(source):
+		sources.append(source)
+	_source_overlay.mesh = _build_face_overlay(sources) if not sources.is_empty() else null
+	_source_overlay.visible = _source_overlay.mesh != null
+
+	var targets := []
+	if can_dump(destination):
+		targets.append(destination)
+	_target_overlay.mesh = _build_face_overlay(targets) if not targets.is_empty() else null
+	_target_overlay.visible = _target_overlay.mesh != null
+
+	_move_preview_active = true
 	_update_cursor()
 
-func clear_dig_preview() -> void:
-	_dig_preview_active = false
+func clear_move_preview() -> void:
+	_move_preview_active = false
 	# Force the pale outline to find the block under the mouse again
 	hovered_cell = NO_CELL
-	if _dig_overlay == null:
-		return
-	_dig_overlay.mesh = null
-	_dig_overlay.visible = false
+	for overlay in [_source_overlay, _target_overlay]:
+		if overlay != null:
+			overlay.mesh = null
+			overlay.visible = false
 
-# Digs every block in the list that may be dug, then rebuilds once and adds the sand to
-# the colony. Returns how many blocks really went away.
-func dig_cells(cells: Array) -> int:
-	var count := 0
-	for cell in cells:
-		# A layer that is switched off cannot be dug while it is out of sight
-		if _is_switched_off(cell):
-			continue
-		if level.dig(cell):
-			count += 1
-	if count == 0:
-		return 0
+# Takes one block out of the level and returns its cell type, or EMPTY when it may not be
+# taken. The ant keeps the type and puts the same block back somewhere else.
+func take_block(cell: Vector3i) -> int:
+	if level == null or _is_switched_off(cell):
+		return LevelData.Cell.EMPTY
+	var kind := level.get_cell(cell)
+	if kind == LevelData.Cell.EMPTY or not level.dig(cell):
+		return LevelData.Cell.EMPTY
 	hovered_cell = NO_CELL
 	rebuild()
-	Colony.add("sand", count)
 	SaveGame.request_save()
-	return count
+	return kind
+
+# Puts a block back in an empty cell. The type comes from take_block, so a moved rock
+# stays rock. Returns false when the cell may not receive a block.
+func place_block(cell: Vector3i, kind: int = LevelData.Cell.SOIL) -> bool:
+	if level == null or not level.can_place(cell):
+		return false
+	level.set_cell(cell, kind if kind != LevelData.Cell.EMPTY else LevelData.Cell.SOIL)
+	hovered_cell = NO_CELL
+	rebuild()
+	SaveGame.request_save()
+	return true
+
+# Dumps a block in one go, for when there is no ant around to do it. The player's tool
+# stays usable, but the work happens instantly instead of being carried. The source is
+# dug away and the pile at the destination grows; no resources are given, because no ant
+# carried anything.
+func move_block(source: Vector3i, destination: Vector3i) -> bool:
+	if level == null or _is_switched_off(source):
+		return false
+	var kind := level.get_cell(source)
+	if kind == LevelData.Cell.EMPTY or not level.can_dig(source):
+		return false
+	if not can_dump(destination):
+		return false
+	level.set_cell(source, LevelData.Cell.EMPTY)
+	hovered_cell = NO_CELL
+	rebuild()
+	dump_block_at(destination)
+	return true
+
+# The green outline around the moves that are waiting for an ant. Orders are dictionaries
+# with a "source" and a "destination" cell.
+func show_move_orders(orders: Array) -> void:
+	if _order_overlay == null or level == null:
+		return
+	var shown := []
+	for order in orders:
+		var source: Vector3i = order["source"]
+		var destination: Vector3i = order["destination"]
+		if level.get_cell(source) != LevelData.Cell.EMPTY and not level.is_forbidden(source) \
+				and not _is_switched_off(source):
+			shown.append(source)
+		if can_dump(destination):
+			shown.append(destination)
+	_order_overlay.mesh = _build_face_overlay(shown) if not shown.is_empty() else null
+	_order_overlay.visible = _order_overlay.mesh != null
+
+# ---- Sand piles at the dump sites ----
+
+# How many blocks have been dumped in this cell
+func dump_count(cell: Vector3i) -> int:
+	return level.get_dump_count(cell) if level != null else 0
+
+# A cell may receive a dumped block when it is empty and its pile is not full
+func can_dump(cell: Vector3i) -> bool:
+	return level != null and level.can_dump(cell)
+
+# Cells that already show a pile or a coming pile, so the ant walks around them instead
+# of through them
+func pile_cells() -> Array:
+	return _piles.keys()
+
+# A small first pile at a fresh site, so the player sees where the loads are going while
+# the first block is still being carried. A site that already has a pile keeps it.
+func show_dump_marker(cell: Vector3i) -> void:
+	if not can_dump(cell) or dump_count(cell) > 0:
+		return
+	if _piles.has(cell):
+		return
+	_set_pile(cell, 1, true)
+
+# Adds one block that has really been dumped. The cell stays empty; only the pile grows.
+# Returns false when the site is full.
+func dump_block_at(cell: Vector3i) -> bool:
+	if not can_dump(cell):
+		return false
+	var count := dump_count(cell) + 1
+	level.set_dump_count(cell, count)
+	_set_pile(cell, count, false)
+	SaveGame.request_save()
+	return true
+
+# Takes the small first pile away when the move is given up. A site that already has
+# blocks keeps its real pile.
+func clear_dump_marker(cell: Vector3i) -> void:
+	if dump_count(cell) > 0:
+		return
+	var pile: Node = _piles.get(cell)
+	if pile != null and is_instance_valid(pile):
+		pile.queue_free()
+	_piles.erase(cell)
+
+# Draws the model that belongs to the number of blocks in this cell
+func _set_pile(cell: Vector3i, count: int, marker: bool) -> void:
+	if level == null:
+		return
+	var index := clampi(count, 1, DUMP_PILES.size()) - 1
+	var old: Node = _piles.get(cell)
+	var pile: Node3D = null
+	if old != null and is_instance_valid(old):
+		if int(old.get_meta("pile_index", -1)) == index:
+			pile = old as Node3D
+		else:
+			old.queue_free()
+	if pile == null:
+		pile = DUMP_PILES[index].instantiate()
+		pile.name = "SandPile"
+		pile.set_meta("pile_index", index)
+		add_child(pile)
+		_piles[cell] = pile
+	var scale_factor := DUMP_MARKER_SCALE if marker else 1.0
+	pile.scale = Vector3.ONE * scale_factor
+	pile.position = Vector3(
+		cell.x + 0.5,
+		cell.y + float(DUMP_PILE_BOTTOM[index]) * scale_factor,
+		-cell.z - 0.5)
+
+# Draws the piles a loaded level already had, so the models and the dump counts never
+# drift apart
+func _restore_piles() -> void:
+	for pile in _piles.values():
+		if is_instance_valid(pile):
+			pile.queue_free()
+	_piles.clear()
+	if level == null:
+		return
+	for key in level.dump_counts:
+		var cell: Vector3i = key
+		var count := level.get_dump_count(cell)
+		if count > 0:
+			_set_pile(cell, count, false)
 
 # ---- Granite around the playfield ----
 
