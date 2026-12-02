@@ -32,6 +32,8 @@ var name: String = "Ant"
 var hunger: int = 100
 var thirst: int = 100
 var need_sleep: int = 0
+# How tired the ant is, 0..100. Rises while it carries a load to the dump pile.
+var fatigue: int = 0
 # How long a nap takes, in game minutes
 var sleeptime: int = 4
 var sleep: bool = false
@@ -50,6 +52,7 @@ var type: int = Type.ANT
 var _hunger_exact: float = 100.0
 var _thirst_exact: float = 100.0
 var _need_sleep_exact: float = 0.0
+var _fatigue_exact: float = 0.0
 var _minute_fraction: float = 0.0
 
 static func type_name(kind: int) -> String:
@@ -103,6 +106,14 @@ func tick(minutes: float) -> void:
 		if clock == 0:
 			age += 1
 
+# Adds fatigue, or takes it away again with a negative amount. The exact value is kept
+# so a slow trickle is not rounded away every frame.
+func add_fatigue(amount: float) -> void:
+	if is_zero_approx(amount):
+		return
+	_fatigue_exact = clampf(_fatigue_exact + amount, 0.0, 100.0)
+	fatigue = roundi(_fatigue_exact)
+
 # The whole row as plain data, for the save and for the registry snapshot
 func to_dict() -> Dictionary:
 	return {
@@ -112,6 +123,7 @@ func to_dict() -> Dictionary:
 		"hunger": hunger,
 		"thirst": thirst,
 		"need_sleep": need_sleep,
+		"fatigue": fatigue,
 		"sleeptime": sleeptime,
 		"sleep": sleep,
 		"current_task": current_task,
@@ -129,6 +141,7 @@ func from_dict(row: Dictionary) -> void:
 	hunger = clampi(int(row.get("hunger", hunger)), 0, 100)
 	thirst = clampi(int(row.get("thirst", thirst)), 0, 100)
 	need_sleep = clampi(int(row.get("need_sleep", need_sleep)), 0, 100)
+	fatigue = clampi(int(row.get("fatigue", fatigue)), 0, 100)
 	sleeptime = maxi(int(row.get("sleeptime", sleeptime)), 1)
 	sleep = bool(row.get("sleep", sleep))
 	current_task = str(row.get("current_task", current_task))
@@ -139,4 +152,5 @@ func from_dict(row: Dictionary) -> void:
 	_hunger_exact = float(hunger)
 	_thirst_exact = float(thirst)
 	_need_sleep_exact = float(need_sleep)
+	_fatigue_exact = float(fatigue)
 	_minute_fraction = 0.0

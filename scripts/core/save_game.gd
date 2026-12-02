@@ -42,9 +42,11 @@ func save_now() -> bool:
 		"version": SAVE_VERSION,
 		"size": level.size,
 		"surface_y": level.surface_y,
+		"hidden_front": level.hidden_front,
 		"cells": level.cells,
 		"forbidden": level.forbidden_cells,
 		"dumps": level.dump_counts,
+		"rooms": level.rooms,
 		"resources": Colony.to_dict(),
 		"ants": Ants.to_dict() if is_instance_valid(Ants) else [],
 	}
@@ -92,6 +94,7 @@ func load_level() -> LevelData:
 		return null
 	var level := LevelData.new(size)
 	level.surface_y = clampi(int(saved_data.get("surface_y", size.y - 1)), 0, size.y - 1)
+	level.hidden_front = clampi(int(saved_data.get("hidden_front", 0)), 0, size.z - 1)
 	var expected := size.x * size.y * size.z
 	var cells = saved_data.get("cells")
 	if cells is PackedByteArray and cells.size() == expected:
@@ -103,6 +106,12 @@ func load_level() -> LevelData:
 	var dumps = saved_data.get("dumps")
 	if dumps is Dictionary:
 		level.dump_counts = dumps
+	var rooms = saved_data.get("rooms")
+	if rooms is Array:
+		for room in rooms:
+			if room is Dictionary:
+				var entry: Dictionary = room
+				level.rooms.append(entry)
 	var resources = saved_data.get("resources")
 	if resources is Dictionary:
 		Colony.from_dict(resources)

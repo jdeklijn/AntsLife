@@ -4,11 +4,37 @@ extends CanvasLayer
 # It belongs to the ant card: it only slides in while an ant is selected, and it sits
 # right under the ant card, so the two never cover each other.
 #
-# The list is meant for the pictures of every room the player can place. For now it only
-# shows its title and an empty hint; the room cards follow in a later step.
+# The cards are the rooms the player can place. Press the left button on a card and drag
+# into the field: a ghost of the room follows the mouse. Green means it fits, red means it
+# does not. Let go to place it; a room that does not fit simply disappears. The right
+# button rotates the ghost by a quarter turn while it is being dragged.
 
 const FONT = preload("res://assets/ui/fonts/Nunito/Nunito-VariableFont_wght.ttf")
 const BOTTOM_MARGIN := 4.0
+const NO_CELL := Vector3i(-999, -999, -999)
+
+# The rooms in the catalogue. The size is width x height x depth in cells, measured the
+# way the room stands by default; rotating swaps width and depth.
+const ROOMS := [
+	{
+		"id": "storage",
+		"name": "Storage room",
+		"size": Vector3i(2, 2, 4),
+		"image": "res://assets/ui/levels/rooms/images/storageroom.jpg",
+	},
+	{
+		"id": "sleep",
+		"name": "Sleep room",
+		"size": Vector3i(2, 2, 4),
+		"image": "res://assets/ui/levels/rooms/images/sleeproom.jpg",
+	},
+	{
+		"id": "fungus",
+		"name": "Fungus room",
+		"size": Vector3i(2, 2, 3),
+		"image": "res://assets/ui/levels/rooms/images/fungusroom.jpg",
+	},
+]
 
 @export var margin: float = 0.0
 @export var slide_time: float = 0.25
@@ -27,10 +53,21 @@ var _open: bool = false
 var _sliding: bool = false
 var _tween: Tween
 
+# ---- Dragging a room into the field ----
+var _selected_card: Control = null
+var _selected_room: Dictionary = {}
+var _dragging: bool = false
+var _drag_room: Dictionary = {}
+var _drag_rotated: bool = false
+# The volume under the mouse last time the ghost was shown
+var _ghost_cell := NO_CELL
+var _ghost_valid: bool = false
+
 func _ready() -> void:
 	layer = 2
 	_build()
 	_panel.visible = false
+	set_process_input(false)
 	_info = get_tree().get_first_node_in_group("ant_info_panel")
 	if _info != null and _info.has_signal("stack_changed"):
 		_info.connect("stack_changed", _on_stack_changed)
@@ -42,6 +79,8 @@ func _ready() -> void:
 func _process(_delta: float) -> void:
 	# The ant card works out its own height, so follow it instead of copying the sums here
 	_layout()
+	if _dragging:
+		_update_drag()
 
 func _build() -> void:
 	var style := StyleBoxFlat.new()
@@ -70,6 +109,12 @@ func _build() -> void:
 	title.text = "ROOMS"
 	column.add_child(title)
 
+	var hint := _make_label(11, text_color)
+	hint.text = "Drag in · right-click rotates · click a room to furnish"
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	hint.modulate.a = 0.55
+	column.add_child(hint)
+
 	# The scroll bar on the right: the cards grow downwards, the panel keeps its size
 	_scroll = ScrollContainer.new()
 	_scroll.name = "RoomList"
@@ -84,15 +129,80 @@ func _build() -> void:
 	_list.add_theme_constant_override("separation", 8)
 	_scroll.add_child(_list)
 
-	_empty = _make_label(13, text_color)
-	_empty.name = "EmptyHint"
-	_empty.text = "No rooms yet"
-	_empty.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_empty.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_empty.custom_minimum_size = Vector2(0.0, 48.0)
-	_empty.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_empty.modulate.a = 0.5
-	_list.add_child(_empty)
+	_empty = null
+	if ROOMS.is_empty():
+		_empty = _make_label(13, text_color)
+		_empty.name = "EmptyHint"
+		_empty.text = "No rooms yet"
+		_empty.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_empty.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		_empty.custom_minimum_size = Vector2(0.0, 48.0)
+		_empty.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_empty.modulate.a = 0.5
+		_list.add_child(_empty)
+
+	_build_cards()
+
+func _build_cards() -> void:
+	if _empty != null:
+		_empty.visible = false
+	for room in ROOMS:
+		_list.add_child(_make_room_card(room))
+
+func _make_room_card(room: Dictionary) -> Control:
+	var card := PanelContainer.new()
+	card.name = "Room_%s" % str(room["id"])
+	card.mouse_filter = Control.MOUSE_FILTER_STOP
+	card.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	card.add_theme_stylebox_override("panel", _card_style(false))
+
+	var column := VBoxContainer.new()
+	column.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	column.add_theme_constant_override("separation", 2)
+	card.add_child(column)
+
+	var image := TextureRect.new()
+	image.texture = load(str(room["image"])) as Texture2D
+	image.custom_minimum_size = Vector2(0.0, 92.0)
+	image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	image.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	column.add_child(image)
+
+	var name_label := _make_label(14, title_color)
+	name_label.text = str(room["name"])
+	name_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	column.add_child(name_label)
+
+	var size: Vector3i = room["size"]
+	var size_label := _make_label(12, text_color)
+	size_label.text = "%d × %d × %d" % [size.x, size.y, size.z]
+	size_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	size_label.modulate.a = 0.65
+	column.add_child(size_label)
+
+	card.gui_input.connect(_on_card_input.bind(room, card))
+	return card
+
+func _card_style(selected: bool) -> StyleBoxFlat:
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(1.0, 1.0, 1.0, 0.06)
+	style.corner_radius_top_left = 8
+	style.corner_radius_top_right = 8
+	style.corner_radius_bottom_left = 8
+	style.corner_radius_bottom_right = 8
+	style.content_margin_left = 4.0
+	style.content_margin_right = 4.0
+	style.content_margin_top = 4.0
+	style.content_margin_bottom = 4.0
+	if selected:
+		style.bg_color = Color(accent_color.r, accent_color.g, accent_color.b, 0.16)
+		style.border_width_left = 2
+		style.border_width_top = 2
+		style.border_width_right = 2
+		style.border_width_bottom = 2
+		style.border_color = accent_color
+	return style
 
 func _make_label(font_size: int, color: Color) -> Label:
 	var label := Label.new()
@@ -101,6 +211,124 @@ func _make_label(font_size: int, color: Color) -> Label:
 	label.add_theme_color_override("font_color", color)
 	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	return label
+
+# ---- Dragging a room in ----
+
+func _on_card_input(event: InputEvent, room: Dictionary, card: Control) -> void:
+	# While furniture is being placed, the mouse belongs to the room menu
+	if get_tree().get_first_node_in_group("room_build") != null:
+		return
+	var button := event as InputEventMouseButton
+	if button == null or button.button_index != MOUSE_BUTTON_LEFT or not button.pressed:
+		return
+	_select_card(card, room)
+	_start_drag(room)
+	card.accept_event()
+
+func _select_card(card: Control, room: Dictionary) -> void:
+	if _selected_card != null and is_instance_valid(_selected_card):
+		_selected_card.add_theme_stylebox_override("panel", _card_style(false))
+	_selected_card = card
+	_selected_room = room
+	card.add_theme_stylebox_override("panel", _card_style(true))
+
+func _start_drag(room: Dictionary) -> void:
+	_dragging = true
+	_drag_room = room
+	_drag_rotated = false
+	_ghost_cell = NO_CELL
+	_ghost_valid = false
+	add_to_group("room_drag")
+	set_process_input(true)
+
+# Node._input runs before the camera and the field tools, so the left release and the
+# right button belong to the drag and never reach them.
+func _input(event: InputEvent) -> void:
+	if not _dragging:
+		return
+	var button := event as InputEventMouseButton
+	if button == null:
+		return
+	if button.button_index == MOUSE_BUTTON_RIGHT:
+		if button.pressed:
+			_rotate_drag()
+		get_viewport().set_input_as_handled()
+		return
+	if button.button_index == MOUSE_BUTTON_LEFT:
+		if not button.pressed:
+			_finish_drag()
+		get_viewport().set_input_as_handled()
+
+func _update_drag() -> void:
+	# A release outside the window never reaches _input, so watch the button itself too
+	if not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+		_finish_drag()
+		return
+	var mouse := get_viewport().get_mouse_position()
+	if _mouse_over_ui(mouse):
+		_hide_ghost()
+		return
+	var view := get_tree().get_first_node_in_group("level_view")
+	var camera := get_viewport().get_camera_3d()
+	if view == null or camera == null:
+		_hide_ghost()
+		return
+	var hit: Dictionary = view.call("ray_hit", camera, mouse)
+	if hit.is_empty():
+		_hide_ghost()
+		return
+	# The empty cell in front of the face under the mouse is where the room's floor goes
+	var normal: Vector3 = hit["normal"]
+	var pointed: Vector3i = hit["cell"] + Vector3i(roundi(normal.x), roundi(normal.y), roundi(-normal.z))
+	var size := _drag_size()
+	var anchor: Vector3i = view.call("room_anchor", pointed, size)
+	_ghost_cell = anchor
+	_ghost_valid = bool(view.call("room_can_place", anchor, size))
+	view.call("show_room_ghost", anchor, size, _ghost_valid)
+
+func _finish_drag() -> void:
+	if not _dragging:
+		return
+	_dragging = false
+	remove_from_group("room_drag")
+	set_process_input(false)
+	var view := get_tree().get_first_node_in_group("level_view")
+	# A room that does not fit is not placed: the ghost simply disappears
+	if _ghost_valid and _ghost_cell != NO_CELL and view != null:
+		view.call("place_room", _drag_room, _ghost_cell, _drag_size())
+	if view != null and view.has_method("hide_room_ghost"):
+		view.call("hide_room_ghost")
+	_ghost_cell = NO_CELL
+	_ghost_valid = false
+
+func _hide_ghost() -> void:
+	var view := get_tree().get_first_node_in_group("level_view")
+	if view != null and view.has_method("hide_room_ghost"):
+		view.call("hide_room_ghost")
+	_ghost_cell = NO_CELL
+	_ghost_valid = false
+
+func _rotate_drag() -> void:
+	_drag_rotated = not _drag_rotated
+
+# The size of the ghost, with width and depth swapped after a right-click
+func _drag_size() -> Vector3i:
+	var size: Vector3i = _drag_room.get("size", Vector3i.ONE)
+	if _drag_rotated:
+		return Vector3i(size.z, size.y, size.x)
+	return size
+
+func _mouse_over_ui(mouse: Vector2) -> bool:
+	if _panel.visible and _panel.get_global_rect().has_point(mouse):
+		return true
+	if _info != null and _info.has_method("get_panel_rect"):
+		var info_rect: Rect2 = _info.call("get_panel_rect")
+		if info_rect.has_area() and info_rect.has_point(mouse):
+			return true
+	var sidebar := _sidebar_rect()
+	if sidebar.has_area() and sidebar.has_point(mouse):
+		return true
+	return get_viewport().gui_get_hovered_control() != null
 
 # ---- Showing and hiding with the ant card ----
 

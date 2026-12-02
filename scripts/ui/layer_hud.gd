@@ -128,11 +128,15 @@ func _ready() -> void:
 	grey_eye = _cropped(grey_eye)
 	closed_green_eye = _cropped(closed_green_eye)
 	closed_grey_eye = _cropped(closed_grey_eye)
-	for face in Face.values():
-		_peeled[face] = 0
 	# Follow the size and the surface of the level that the level view built, so the eyes
 	# work for any level size without a constant per level
 	_level = _find_level()
+	# The level view starts with the front half hidden; show those layers as peeled, so
+	# the eyes can put them back
+	for face in Face.values():
+		_peeled[face] = 0
+	if _level != null:
+		_peeled[Face.FRONT] = _level.hidden_front
 	# The signs sit in their own layer under the eyes. The eyes are rebuilt on every view
 	# change, the signs are not, so they keep their place.
 	_sign_root = Control.new()

@@ -119,6 +119,15 @@ const MAX_DUMPS := 4
 # drawn in it, so this count is the only level state that says how full the pile is.
 var dump_counts: Dictionary = {}  # Vector3i -> int
 
+# Rooms the player has placed: one dictionary per room with its id, name, bottom-min
+# corner ("cell") and size in cells ("size"). The cells stay empty; the room is a marker
+# on the map, drawn by the level view.
+var rooms: Array[Dictionary] = []
+# How many front layers are hidden right now. The blocks are still there (they can be
+# dug and saved), but the level view leaves them out and the backdrop covers them. The
+# player changes this row by row with the layer eyes (V and Alt+V); the ground follows.
+var hidden_front: int = 0
+
 func get_dump_count(p: Vector3i) -> int:
 	return int(dump_counts.get(p, 0))
 

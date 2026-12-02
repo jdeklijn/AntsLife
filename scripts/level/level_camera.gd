@@ -35,6 +35,10 @@ signal view_changed(view_name: String, view_index: int)
 # 90 straight down. The front view the game opens with uses this too, so the ant is seen
 # from above instead of edge-on. Set it to -1 to keep the angle of the Camera3D node.
 @export_range(-1.0, 89.0, 1.0) var side_pitch_degrees: float = 30.0
+# How far the opening view is turned to the right, in degrees. A small angle shows the
+# side of the field as well, so the grass and the cut-away soil read as a 3D scene
+# instead of a flat front view. Set it to 0 to look straight at the front face.
+@export_range(-45.0, 45.0, 1.0) var start_yaw_degrees: float = 0.0
 # The field of view is multiplied by this for every notch of the mouse wheel
 @export var wheel_zoom_step: float = 0.9
 # The field of view is halved this many times per second while + or - is held
@@ -107,7 +111,7 @@ func _ready() -> void:
 		var along := (level_center - global_position).dot(forward)
 		_target = global_position + forward * along
 		_distance = global_position.distance_to(_target)
-	_yaw = rotation.y
+	_yaw = rotation.y + deg_to_rad(start_yaw_degrees)
 	_pitch = rotation.x
 	# The start view is the front side view, so take its angle from the export when set
 	if side_pitch_degrees >= 0.0:
@@ -161,6 +165,15 @@ func _first_ant() -> Node3D:
 	return null
 
 func _input(event: InputEvent) -> void:
+	# While a room is dragged in, the right button rotates the room instead of the view
+	if get_tree().get_first_node_in_group("room_drag") != null:
+		# Drop a look-around that was still held when the drag began
+		_dragging = false
+		return
+	# While furniture is placed, the right button stops the placement
+	if get_tree().get_first_node_in_group("room_build") != null:
+		_dragging = false
+		return
 	# Right mouse button: hold it down and drag to look around freely
 	var button := event as InputEventMouseButton
 	if button != null:
@@ -203,6 +216,12 @@ func _sync_view_from_angles() -> void:
 	_announce()
 
 func _unhandled_input(event: InputEvent) -> void:
+	# A room drag owns the left button until it is dropped
+	if get_tree().get_first_node_in_group("room_drag") != null:
+		return
+	# The room menu owns the mouse while furniture is being placed
+	if get_tree().get_first_node_in_group("room_build") != null:
+		return
 	if event is InputEventMouseButton:
 		# The left button slides the level. A press that does not move is a click, so the
 		# ant can still select itself when the button is released.

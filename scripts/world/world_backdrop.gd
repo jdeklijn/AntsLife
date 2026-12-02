@@ -140,12 +140,16 @@ var _ground: MeshInstance3D
 var _ceiling_material: StandardMaterial3D
 var _ceiling: MeshInstance3D
 var _surface: float = 0.0
+var _level: LevelData
+# How many front layers the plain covered when it was last built
+var _ground_hidden: int = 0
 var _lights: Array[Dictionary] = []
 var _sun: DirectionalLight3D
 var _sun_day_color: Color = Color(1.0, 1.0, 1.0)
 var _sun_day_energy: float = 1.0
 
 func _ready() -> void:
+	_level = LevelData.find_sibling(self)
 	var height := _surface_height()
 	_surface = height
 	_build_environment()
@@ -156,6 +160,7 @@ func _ready() -> void:
 # Above the grass the plain is visible and the rock roof is not; below it is the other way
 # round. Hide the one that cannot be seen from where the camera is.
 func _process(_delta: float) -> void:
+	_follow_hidden_front()
 	var camera := get_viewport().get_camera_3d()
 	if camera == null:
 		return
@@ -166,6 +171,19 @@ func _process(_delta: float) -> void:
 		_ceiling.visible = not above
 	if above and _ground_material != null:
 		_ground_material.set_shader_parameter("camera_pos", camera.global_position)
+
+# The plain covers the hidden front layers. When the player switches one back on, the
+# hole over the field and the window in the plain both grow with it, row by row, so the
+# grass uncovers exactly the part that became visible again.
+func _follow_hidden_front() -> void:
+	if _level == null or _level.hidden_front == _ground_hidden:
+		return
+	_ground_hidden = _level.hidden_front
+	if _ground != null:
+		_ground.mesh = _make_ground_mesh()
+	if _ground_material != null:
+		_ground_material.set_shader_parameter("level_max",
+			Vector3(float(_level.size.x), float(_level.surface_y + 1), float(-_level.hidden_front)))
 
 # In this level the grass is the top cell row, so its surface is surface_y + 1
 func _surface_height() -> float:
@@ -209,10 +227,43 @@ func _build_environment() -> void:
 	add_child(world_env)
 
 func _build_ground(height: float) -> void:
-	# The plain is a ring, not a full plane: it has a hole exactly over the level. The
-	# blocks already carry the grass there, and a hole that is a hair too small (or a
-	# plain that sits a hair too low) shows the soil side of the top blocks as a brown
-	# line along the whole edge.
+	# The plain is a ring, not a full plane: it has a hole exactly over the visible part
+	# of the level. The blocks already carry the grass there, and a hole that is a hair
+	# too small (or a plain that sits a hair too low) shows the soil side of the top
+	# blocks as a brown line along the whole edge.
+	if _ground_shader == null:
+		_ground_shader = Shader.new()
+		_ground_shader.code = GROUND_SHADER_CODE
+	var material := ShaderMaterial.new()
+	material.shader = _ground_shader
+	material.set_shader_parameter("albedo_texture", ground_texture)
+	material.set_shader_parameter("tint", ground_tint)
+	material.set_shader_parameter("window_alpha", window_alpha)
+	var level := _level
+	if level != null:
+		material.set_shader_parameter("level_min",
+			Vector3(0.0, 0.0, float(-level.size.z)))
+		# The hidden front layers are covered by the plain, so the window ends at the
+		# visible face; _follow_hidden_front grows it again when they come back
+		material.set_shader_parameter("level_max",
+			Vector3(float(level.size.x), float(level.surface_y + 1), float(-level.hidden_front)))
+		_ground_hidden = level.hidden_front
+
+	var ground := MeshInstance3D.new()
+	ground.name = "Ground"
+	ground.mesh = _make_ground_mesh()
+	ground.material_override = material
+	ground.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# Exactly at the grass surface, so the grass of the blocks and the plain form one
+	# unbroken field
+	ground.position = Vector3(0.0, height, 0.0)
+	add_child(ground)
+	_ground_material = material
+	_ground = ground
+
+# The ring with a hole over the visible part of the field, rebuilt when the hidden front
+# layers change.
+func _make_ground_mesh() -> ArrayMesh:
 	var half := ground_size * 0.5
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -224,35 +275,7 @@ func _build_ground(height: float) -> void:
 		_add_ground_quad(st, hole.position.x, hole.end.y, hole.end.x, half)
 	else:
 		_add_ground_quad(st, -half, -half, half, half)
-
-	# Unshaded, like the block shader, so the plain matches the grass tiles in brightness.
-	# The shader also opens the see-through window over the line of sight to the field.
-	if _ground_shader == null:
-		_ground_shader = Shader.new()
-		_ground_shader.code = GROUND_SHADER_CODE
-	var material := ShaderMaterial.new()
-	material.shader = _ground_shader
-	material.set_shader_parameter("albedo_texture", ground_texture)
-	material.set_shader_parameter("tint", ground_tint)
-	material.set_shader_parameter("window_alpha", window_alpha)
-	var level := LevelData.find_sibling(self)
-	if level != null:
-		material.set_shader_parameter("level_min",
-			Vector3(0.0, 0.0, float(-level.size.z)))
-		material.set_shader_parameter("level_max",
-			Vector3(float(level.size.x), float(level.surface_y + 1), 0.0))
-
-	var ground := MeshInstance3D.new()
-	ground.name = "Ground"
-	ground.mesh = st.commit()
-	ground.material_override = material
-	ground.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	# Exactly at the grass surface, so the grass of the blocks and the plain form one
-	# unbroken field
-	ground.position = Vector3(0.0, height, 0.0)
-	add_child(ground)
-	_ground_material = material
-	_ground = ground
+	return st.commit()
 
 # One flat quad at the surface, given by its two opposite corners in world x/z. The
 # corners are wound like the top face of a block, so the plain is visible from above,
@@ -269,13 +292,14 @@ func _add_ground_quad(st: SurfaceTool, x0: float, z0: float, x1: float, z1: floa
 		st.add_vertex(corner)
 
 # The spot the level covers, in world x/z: the ring leaves a hole there. The level
-# starts at x 0 and at world z = -size.z, and is size.x by size.z blocks big.
+# starts at x 0 and at world z = -size.z, and is size.x by size.z blocks big. The hidden
+# front layers stay under the plain, so the hole stops at the visible face and follows it
+# when the player brings layers back.
 func _level_footprint() -> Rect2:
-	var level := LevelData.find_sibling(self)
-	if level == null:
+	if _level == null:
 		return Rect2()
-	return Rect2(Vector2(0.0, float(-level.size.z)),
-		Vector2(float(level.size.x), float(level.size.z)))
+	return Rect2(Vector2(0.0, float(-_level.size.z)),
+		Vector2(float(_level.size.x), float(_level.size.z - _level.hidden_front)))
 
 # The underside of the ground. The grass plane is single-sided, so from below it is
 # invisible and you would look straight into the sky. This plane is the mirror image

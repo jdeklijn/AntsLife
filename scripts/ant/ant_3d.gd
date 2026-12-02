@@ -25,16 +25,20 @@ extends Node3D
 @export_range(0.1, 3.0, 0.05) var walking_speed: float = 1.0
 
 # ---- Walking (click to point) ----
-# How fast the ant walks, in blocks per second. The legs run at this speed too: see
+# How fast the ant walks, in blocks per second, on a player move order and while it walks
+# empty-handed during a job. The legs run at this speed too: see
 # AntModelAnimation.WALK_STRIDE.
-@export var move_speed: float = 1.0
-# How quickly the ant turns towards the direction it walks
-@export var turn_speed: float = 10.0
-# How close the ant has to get before it stops
-@export var arrive_distance: float = 0.05
-# How fast the ant moves while doing a job (carrying a block, climbing a shaft), in blocks
-# per second. Higher than move_speed so a move order does not take minutes to watch.
-@export var job_speed: float = 3.0
+@export var move_speed: float = 3.0
+# Carrying a load to the dump site is a little slower than walking empty-handed, so a
+# full trip reads as work instead of a sprint.
+@export var carry_speed: float = 2.0
+# A load in the mandibles tires the ant out: this much fatigue (0..100) per second while
+# it carries, and how fast it recovers while it does anything else.
+@export_range(0.0, 10.0, 0.05) var fatigue_per_second: float = 1.2
+@export_range(0.0, 10.0, 0.05) var fatigue_recovery_per_second: float = 0.35
+# Where the sand clump sits in the ant's own space. Forward is -Z, so it hangs just in
+# front of the mandibles, a little below the head.
+@export var carry_load_offset: Vector3 = Vector3(0.0, 0.20, -0.19)
 # How long the ant scrapes at the block at the start of every load
 @export var dig_time: float = 0.7
 # A block is moved in this many loads. The sand pile at the destination grows with every
@@ -103,12 +107,17 @@ var data: AntData = null
 
 # The render layer only the ant is on, so the follow light can pick it out of the scene
 const LIGHT_LAYER := 2
+const ANT_CARRY_LOAD := preload("res://scripts/ant/ant_carry_load.gd")
 
 var selected: bool = false
 var _ring: MeshInstance3D
-var _walk_target: Vector3
-var _has_walk_target: bool = false
+# The sand clump in the mandibles while the ant carries a load to the dump pile
+var _carry_load: AntCarryLoad = null
 var _walking: bool = false
+# The cell the player last clicked and whether the walk loop is running. A new click
+# replaces the goal; the loop picks it up after the step it is on.
+var _player_goal := AntNavigation.NO_CELL
+var _player_walking: bool = false
 
 # ---- Moving jobs ----
 # The moves the player handed to this ant, oldest first. Every order is a dictionary with
@@ -153,6 +162,7 @@ func _ready() -> void:
 	# Face the player while standing still. Walking turns the ant its own way later on.
 	rotation.y = deg_to_rad(idle_facing_degrees)
 	_make_ring()
+	_make_carry_load()
 	if follow_light:
 		_make_follow_light()
 	if show_hit_box:
@@ -202,6 +212,18 @@ func _make_ring() -> void:
 	_ring.material_override = material
 	_ring.visible = selected
 	add_child(_ring)
+
+# The clump of sand the ant carries. It is a child of the ant, so it walks and turns
+# along with the body, and it only shows while the action is "Carry".
+func _make_carry_load() -> void:
+	_carry_load = ANT_CARRY_LOAD.new()
+	_carry_load.name = "CarryLoad"
+	_carry_load.position = carry_load_offset
+	add_child(_carry_load)
+
+func _update_carry_load() -> void:
+	if _carry_load != null:
+		_carry_load.visible = current_action == "Carry"
 
 # The ant carries a light of its own, high enough above it to light the whole body. Only
 # the ant's render layer is lit by it, so the beam does not show on the grass.
@@ -282,88 +304,172 @@ func _model_root() -> Node3D:
 			return child as Node3D
 	return null
 
-# ---- Walking over the grass (click to point) ----
+# ---- Walking (click to point) ----
 
-# Sends the ant to the spot under the mouse when it is on the grass. Returns false when
-# the click missed the level, so the caller can clear the selection instead.
+# Sends the ant to the cell under the mouse. The click may land on the grass, on the front
+# face of the cutaway or on a wall in a tunnel; the ant walks to a cell it can stand in.
+# Returns false when the click missed the field, so the caller can clear the selection.
 func walk_to_mouse() -> bool:
-	var point := _mouse_ground_point()
-	if point == Vector3.INF:
-		return false
-	walk_to(point)
-	return true
-
-# Where the mouse points on the grass surface, or Vector3.INF when it misses the level
-func _mouse_ground_point() -> Vector3:
 	var camera := get_viewport().get_camera_3d()
-	var level := LevelData.find_sibling(self)
-	if camera == null or level == null:
-		return Vector3.INF
-	var height := float(level.surface_y + 1)
-	var mouse := get_viewport().get_mouse_position()
-	var origin := camera.project_ray_origin(mouse)
-	var direction := camera.project_ray_normal(mouse)
-	var hit = Plane(Vector3.UP, height).intersects_ray(origin, direction)
-	if hit == null:
-		return Vector3.INF
-	var point: Vector3 = hit
-	var cell := world_to_cell(point)
-	var surface := Vector3i(cell.x, level.surface_y, cell.z)
-	if not level.in_bounds(surface) or level.get_cell(surface) == LevelData.Cell.EMPTY:
-		return Vector3.INF
-	return Vector3(point.x, height, point.z)
+	var view := _level_view()
+	if camera == null or view == null or not view.has_method("ray_hit"):
+		return false
+	var hit: Dictionary = view.call("ray_hit", camera, get_viewport().get_mouse_position())
+	if hit.is_empty():
+		return false
+	# The ant is working or falling: the click still lands on the field, so the selection
+	# stays, but the job keeps the ant.
+	if _job_running or _falling:
+		return true
+	# The empty cell in front of the face that was clicked: above the grass, or in front
+	# of a wall. The normal comes back in world space and world z runs the other way than
+	# the level's z, so the z is mirrored back.
+	var cell: Vector3i = hit["cell"]
+	var normal: Vector3 = hit["normal"]
+	var target := cell + Vector3i(roundi(normal.x), roundi(normal.y), -roundi(normal.z))
+	var level := _level_data()
+	if level == null:
+		return false
+	# A face on the outside of the field (the exposed cut) has no floor in front of it.
+	# Look for a cell just inside the field first, so a click on the lintel above a tunnel
+	# mouth ends in the tunnel instead of on the bare front face.
+	if level.in_bounds(target) and _nav.can_walk(level, target):
+		return walk_to_cell(target)
+	if walk_to_cell_near(cell):
+		return true
+	return walk_to_cell(target)
+
+# Walks to the cell the player pointed at. If that cell cannot hold the ant, the nearest
+# cell around it that can is used, so a click on a face always moves the ant somewhere.
+func walk_to_cell(target: Vector3i) -> bool:
+	if _job_running or _falling:
+		return false
+	var level := _level_data()
+	if level == null:
+		return false
+	var blocked := _blocked_piles()
+	return _walk_first(level, _walk_goals_near(level, target, blocked, false), blocked)
+
+# A cell just inside the field, near a clicked outer face: the opening of a tunnel or a
+# hole in the cut. The search stays close to the click, so only the opening next to it
+# counts and a plain wall still sends the ant to the face itself.
+func walk_to_cell_near(cell: Vector3i) -> bool:
+	if _job_running or _falling:
+		return false
+	var level := _level_data()
+	if level == null:
+		return false
+	var blocked := _blocked_piles()
+	return _walk_first(level, _walk_goals_near(level, cell, blocked, true, 1.5), blocked)
+
+func _walk_first(level: LevelData, goals: Array[Vector3i], blocked: Dictionary) -> bool:
+	for goal in goals:
+		if _nav.find_path(level, _cell_now(), [goal], blocked).is_empty():
+			continue
+		_start_player_walk(goal)
+		return true
+	return false
+
+# The clicked cell first, then the standable cells around it, closest to the click first.
+# `inside_only` skips the outer margin, and `max_distance` limits how far the fallback
+# looks. Clicking a face in the middle of the ground has no open cell in front of it; the
+# ant then walks to the nearest spot it can reach, usually the surface above it.
+func _walk_goals_near(level: LevelData, center: Vector3i, blocked: Dictionary,
+		inside_only: bool, max_distance := 0.0) -> Array[Vector3i]:
+	var goals: Array[Vector3i] = []
+	if not inside_only and not blocked.has(center) and _nav.can_walk(level, center):
+		goals.append(center)
+	var limit := max_distance * max_distance
+	var found: Array[Vector3i] = []
+	for dy in range(-2, 3):
+		for dx in range(-2, 3):
+			for dz in range(-2, 3):
+				if dx == 0 and dy == 0 and dz == 0:
+					continue
+				var c := center + Vector3i(dx, dy, dz)
+				if inside_only and not level.in_bounds(c):
+					continue
+				if blocked.has(c) or not _nav.can_walk(level, c):
+					continue
+				if max_distance > 0.0 and Vector3(c - center).length_squared() > limit:
+					continue
+				if not found.has(c):
+					found.append(c)
+	found.sort_custom(func(a: Vector3i, b: Vector3i) -> bool:
+		return Vector3(a - center).length_squared() < Vector3(b - center).length_squared())
+	goals.append_array(found)
+	return goals
 
 # World position to the cell it lies in (world z is the negative of the level z)
 func world_to_cell(p: Vector3) -> Vector3i:
 	return Vector3i(floori(p.x), floori(p.y), floori(-p.z))
 
-# Turns towards the point and walks there in a straight line, over the grass
-func walk_to(point: Vector3) -> void:
-	# A job has the ant: a click on the grass does not pull it away halfway
-	if _job_running or _falling:
+# Starts walking, or points a walk that is already going at a new cell. The loop below
+# re-plans after the step it is on, so the ant takes the new route from where it stands.
+func _start_player_walk(goal: Vector3i) -> void:
+	_player_goal = goal
+	_set_action("")
+	if _player_walking:
 		return
-	_walk_target = Vector3(point.x, global_position.y, point.z)
-	if _walk_target.distance_to(global_position) <= arrive_distance:
-		return
-	_has_walk_target = true
-	current_action = ""
-	if is_instance_valid(Ants):
-		Ants.set_action(self, current_action)
-	_set_walking(true)
+	_player_walking = true
+	_run_player_walk()
 
+func _run_player_walk() -> void:
+	while _player_goal != AntNavigation.NO_CELL:
+		var goal := _player_goal
+		var level := _level_data()
+		if level == null:
+			break
+		var path := _nav.find_path(level, _cell_now(), [goal], _blocked_piles())
+		if path.is_empty():
+			break
+		# A job or a new click takes over: finish the step that is running, then stop or
+		# plan the new goal from the cell the ant has reached.
+		var redirected := func() -> bool:
+			return _job_running or _player_goal != goal
+		await _walk_path(path, redirected, move_speed)
+		if _player_goal == goal:
+			break
+	_player_walking = false
+	_player_goal = AntNavigation.NO_CELL
+
+# A job or a fall takes the ant over. The walk loop stops after the step it is on.
 func stop_walking() -> void:
-	if not _has_walk_target:
-		return
-	_has_walk_target = false
-	_set_walking(false)
+	_player_goal = AntNavigation.NO_CELL
 
 func is_walking() -> bool:
-	return _has_walk_target
+	return _player_walking
 
 func _process(delta: float) -> void:
+	# Carrying a load tires the ant out, also while a job is moving it
+	_update_fatigue(delta)
 	# The climbing pose has to keep blending while a job moves the ant
 	_update_climb_pose(delta)
 	# A job or a fall moves the ant itself, step by step
 	if _job_running or _falling:
 		return
-	if _has_walk_target:
-		var to := _walk_target - global_position
-		to.y = 0.0
-		var distance := to.length()
-		if distance <= arrive_distance:
-			global_position = Vector3(_walk_target.x, global_position.y, _walk_target.z)
-			stop_walking()
-		else:
-			var direction := to / distance
-			global_position += direction * minf(move_speed * delta, distance)
-			# Face the way we walk. Godot's forward is -Z, so the yaw comes from the direction.
-			var wanted := atan2(-direction.x, -direction.z) + deg_to_rad(facing_offset_degrees)
-			rotation.y = lerp_angle(rotation.y, wanted, 1.0 - exp(-turn_speed * delta))
-		# Keep the cell in step with the body, so the ground checks below use the cell the
-		# ant is really standing in
-		cell = world_to_cell(global_position)
-	# The block under the ant can be dug away while it walks over it or stands still
+	# A walk climbs along walls on purpose, so some of its cells have no floor. Dropping
+	# the ant there would pull it straight back into the pit it is climbing out of.
+	if _player_walking:
+		return
+	# The block under the ant can be dug away while it stands still
 	_check_support()
+	# Nothing is walking any more, so the legs must not keep running: a walk that was cut
+	# short still has to end in the idle pose
+	if _walking:
+		_set_walking(false)
+
+# Carrying is heavy work: the fatigue rises while the ant walks with the load and drains
+# again while it does anything else. The exact value lives on the ant's row, so the panel
+# and the save see the same number.
+func _update_fatigue(delta: float) -> void:
+	var row := get_ant_data()
+	if row == null:
+		return
+	if current_action == "Carry":
+		row.add_fatigue(fatigue_per_second * delta)
+	else:
+		row.add_fatigue(-fatigue_recovery_per_second * delta)
 
 # Switches between the walk clip and the idle clip. A model without clips is animated by
 # AntModelAnimation instead, which fades into its own walking motion.
@@ -380,24 +486,52 @@ func _set_walking(walking: bool) -> void:
 
 # ---- Moving blocks: the player marks a block and its new spot, the ant carries it ----
 
-# Called by the dig tool for every block the player marks. The ant queues the move and
-# starts working through the list. Returns false when the block or the dump site is no good.
+# Called by the dig tool for a single block. A load of several blocks goes through
+# assign_load, so a tunnel or shaft can contain blocks that are still buried.
 func assign_move(source: Vector3i, destination: Vector3i) -> bool:
+	return assign_load([source], destination)
+
+# Queues a whole load (at most four blocks) to one dump cell. The blocks do not all have
+# to be reachable yet: a tunnel or shaft is dug from the exposed end inwards, so
+# _run_jobs picks whichever block can be reached now and the next one after that.
+func assign_load(sources: Array, destination: Vector3i) -> bool:
 	var level := _level_data()
-	if level == null or not level.can_dig(source) or not _can_dump_at(destination):
+	if level == null or sources.is_empty():
 		return false
-	# Only blocks the ant can reach from the side or from above; otherwise it would have
-	# to stand inside the block and sink into the hole it makes.
-	if _nav.work_cells(level, source, _blocked_piles()).is_empty():
+	if not level.can_dump(destination):
+		return false
+	# The whole load has to fit on the pile at once
+	if level.get_dump_count(destination) + sources.size() > LevelData.MAX_DUMPS:
+		return false
+	# Every block has to be solid ground, not forbidden and not covered by a pile
+	for source in sources:
+		var cell: Vector3i = source
+		if not level.in_bounds(cell) or level.get_cell(cell) == LevelData.Cell.EMPTY \
+				or level.is_forbidden(cell) \
+				or level.get_dump_count(cell + Vector3i.UP) > 0:
+			return false
+	# At least one block has to be workable now, otherwise the load can never start
+	var blocked := _blocked_piles()
+	var ready := false
+	for source in sources:
+		var cell: Vector3i = source
+		if level.can_dig(cell) and not _nav.work_cells(level, cell, blocked).is_empty():
+			ready = true
+			break
+	if not ready:
 		return false
 	# A second pick on the same source corrects its destination instead of queueing the
 	# block twice
-	for order in _orders:
-		if order["source"] == source:
-			order["destination"] = destination
-			_refresh_orders()
-			return true
-	_orders.append({ "source": source, "destination": destination })
+	for source in sources:
+		var cell: Vector3i = source
+		var queued := false
+		for order in _orders:
+			if order["source"] == cell:
+				order["destination"] = destination
+				queued = true
+				break
+		if not queued:
+			_orders.append({ "source": cell, "destination": destination })
 	_refresh_orders()
 	if not _job_running:
 		_run_jobs()
@@ -408,19 +542,47 @@ func assign_move(source: Vector3i, destination: Vector3i) -> bool:
 func _run_jobs() -> void:
 	if _job_running:
 		return
-	# The job takes over from a walk the player started a moment before
-	stop_walking()
 	_job_running = true
+	# The job takes over from a walk the player started a moment before. Stop the walk
+	# loop and wait for the step that is already running, so two moves do not pull at the
+	# ant at the same time.
+	stop_walking()
+	while _player_walking or _falling:
+		await get_tree().process_frame
 	_last_dug_stand = AntNavigation.NO_CELL
+	_last_dug_source = AntNavigation.NO_CELL
 	while not _orders.is_empty():
-		var order: Dictionary = _orders[0]
-		var source: Vector3i = order["source"]
-		var destination: Vector3i = order["destination"]
 		var level := _level_data()
-		if level == null or not level.can_dig(source) or not _can_dump_at(destination):
+		if level == null:
+			_orders.clear()
+			_refresh_orders()
+			break
+		# A load can contain blocks that are still buried. Pick the first one the ant can
+		# reach now; digging it opens the way for the next block of the same load.
+		var blocked := _blocked_piles()
+		var index := -1
+		for i in _orders.size():
+			var candidate: Dictionary = _orders[i]
+			var candidate_source: Vector3i = candidate["source"]
+			var candidate_destination: Vector3i = candidate["destination"]
+			if not level.can_dig(candidate_source) or not _can_dump_at(candidate_destination):
+				continue
+			if _nav.work_cells(level, candidate_source, blocked).is_empty():
+				continue
+			index = i
+			break
+		if index == -1:
+			# Nothing in the queue can be dug right now. Drop the first order so the ant
+			# never hangs; the rest may still become workable after another ant digs.
 			_orders.pop_front()
 			_refresh_orders()
 			continue
+		if index > 0:
+			_orders.push_front(_orders.pop_at(index))
+			_refresh_orders()
+		var order: Dictionary = _orders[0]
+		var source: Vector3i = order["source"]
+		var destination: Vector3i = order["destination"]
 		var moved: bool = await _carry_block(source, destination)
 		_orders.pop_front()
 		_refresh_orders()
@@ -457,7 +619,8 @@ func _carry_block(source: Vector3i, destination: Vector3i) -> bool:
 		return false
 	var kind := level.get_cell(source)
 	var stand_after_take := AntNavigation.NO_CELL
-	for trip in trips_per_block:		_set_action("Dig")
+	for trip in trips_per_block:
+		_set_action("Dig")
 		await _wait(dig_time)
 		var last := trip == trips_per_block - 1
 		if last:
@@ -465,15 +628,16 @@ func _carry_block(source: Vector3i, destination: Vector3i) -> bool:
 			# once the block is gone, leave the block in the ground instead of sinking.
 			if not await _move_off_block(source):
 				return false
-			stand_after_take = _cell_now()
 			# The block leaves the ground on the final load
 			if int(view.call("take_block", source)) == LevelData.Cell.EMPTY:
 				view.call("clear_dump_marker", destination)
 				return false
+			# The ant that stayed on the block drops one cell onto the floor below
 			await _settle_now()
+			stand_after_take = _cell_now()
 			_refresh_orders()
 		_set_action("Carry")
-		var target_stand: Vector3i = await _walk_next_to(destination, source)
+		var target_stand: Vector3i = await _walk_next_to(destination, source, carry_speed)
 		if target_stand == AntNavigation.NO_CELL:
 			# The destination turned out to be out of reach. Only the last trip has taken
 			# the block out of the ground, so only that one has something to put back.
@@ -482,6 +646,8 @@ func _carry_block(source: Vector3i, destination: Vector3i) -> bool:
 			view.call("clear_dump_marker", destination)
 			return false
 		await _wait(load_drop_time)
+		# The load is on the ground now, so the ant walks back empty-handed
+		_set_action("")
 		if last:
 			# The block is really dumped: the pile grows by one whole block
 			if not bool(view.call("dump_block_at", destination)):
@@ -499,6 +665,7 @@ func _carry_block(source: Vector3i, destination: Vector3i) -> bool:
 	# The block is dumped: a dirt block gives one sand and one wood, the same as digging
 	# it out did
 	_last_dug_stand = stand_after_take
+	_last_dug_source = source
 	Colony.add("sand", 1)
 	Colony.add("wood", 1)
 	SaveGame.request_save()
@@ -532,15 +699,17 @@ func _stand_goals_next_to(target: Vector3i) -> Array[Vector3i]:
 		var c: Vector3i = target + dir
 		if blocked.has(c):
 			continue
-		if _nav.is_open(level, c) and _nav.can_stand(level, c):
+		if _nav.is_open(level, c) and _nav.can_walk(level, c):
 			goals.append(c)
 	return goals
 
 # The nearest cell beside the block where the ant can stand and reach it. Cells beside
 # the block go first, so the ant does not stay in the hole it just made or put a block on
 # its own head; cells above or below are the fallback. `avoid` is a cell the ant prefers
-# not to walk through (the hole it just dug), as long as a detour exists.
-func _walk_next_to(target: Vector3i, avoid := AntNavigation.NO_CELL) -> Vector3i:
+# not to walk through (the hole it just dug), as long as a detour exists. `speed` lets
+# the carry leg walk slower than an empty trip.
+func _walk_next_to(target: Vector3i, avoid := AntNavigation.NO_CELL,
+		speed := -1.0) -> Vector3i:
 	var level := _level_data()
 	if level == null:
 		return AntNavigation.NO_CELL
@@ -555,7 +724,7 @@ func _walk_next_to(target: Vector3i, avoid := AntNavigation.NO_CELL) -> Vector3i
 		var c: Vector3i = target + dir
 		if blocked.has(c):
 			continue
-		if not _nav.is_open(level, c) or not _nav.can_stand(level, c):
+		if not _nav.is_open(level, c) or not _nav.can_walk(level, c):
 			continue
 		if dir.y == 0:
 			sides.append(c)
@@ -571,7 +740,7 @@ func _walk_next_to(target: Vector3i, avoid := AntNavigation.NO_CELL) -> Vector3i
 			path = _nav.find_path(level, _cell_now(), verticals, blocked)
 	if path.is_empty():
 		return AntNavigation.NO_CELL
-	var ok: bool = await _walk_path(path)
+	var ok: bool = await _walk_path(path, Callable(), speed)
 	return path[path.size() - 1] if ok else AntNavigation.NO_CELL
 
 # The nearest cell from which the ant can work on the block, and walk there. Only cells
@@ -592,13 +761,17 @@ func _walk_to_work_cell(target: Vector3i) -> Vector3i:
 	return path[path.size() - 1] if ok else AntNavigation.NO_CELL
 
 # Before the block leaves the ground the ant has to be on a cell that still holds it
-# afterwards: a step off the top, or a side cell with its own floor or wall. False when
-# there is no such cell, so the caller can leave the block in the ground.
+# afterwards: a step off the top, or a side cell with its own floor. Standing on the block
+# itself is fine when there is a floor under it: the ant then drops one cell with the block
+# gone, which is how it digs a hole deeper. False when there is no such cell, so the caller
+# can leave the block in the ground.
 func _move_off_block(source: Vector3i) -> bool:
 	var level := _level_data()
 	if level == null:
 		return false
 	if _nav.stands_without(level, _cell_now(), source):
+		return true
+	if _cell_now() == source + Vector3i.UP and _nav.is_solid(level, source + Vector3i.DOWN):
 		return true
 	var blocked := _blocked_piles()
 	var goals: Array[Vector3i] = []
@@ -620,28 +793,39 @@ func _move_off_block(source: Vector3i) -> bool:
 
 # After the work is done the ant goes back to the spot where it dug the last block. The
 # cell it stood on then is safe by construction, so the ant ends up next to the hole
-# instead of staying at the dump site.
-func _walk_back_to(cell: Vector3i) -> void:
+# instead of staying at the dump site. The hole itself is avoided when possible, so the
+# ant does not dive into it on the way back.
+func _walk_back_to(cell: Vector3i, avoid := AntNavigation.NO_CELL) -> void:
 	var level := _level_data()
 	if level == null or cell == AntNavigation.NO_CELL:
 		return
 	if _cell_now() == cell:
 		return
 	var blocked := _blocked_piles()
-	if not _nav.can_stand(level, cell) or blocked.has(cell):
+	if not _nav.can_walk(level, cell) or blocked.has(cell):
 		return
-	var path := _nav.find_path(level, _cell_now(), [cell], blocked)
+	var avoid_blocked := blocked
+	if avoid != AntNavigation.NO_CELL:
+		avoid_blocked = blocked.duplicate()
+		avoid_blocked[avoid] = true
+	var path := _nav.find_path(level, _cell_now(), [cell], avoid_blocked)
+	if path.is_empty() and avoid != AntNavigation.NO_CELL:
+		path = _nav.find_path(level, _cell_now(), [cell], blocked)
 	if path.is_empty():
 		return
 	await _walk_path(path)
 
 # Follows a grid path. Every step is its own little move, so the ant walks over the floor
 # and climbs along the walls instead of gliding through the ground.
-func _walk_path(path: Array[Vector3i]) -> bool:
+func _walk_path(path: Array[Vector3i], stop_check := Callable(), speed := -1.0) -> bool:
 	var ok := true
 	var steps := _expand_path(path)
 	for i in range(1, steps.size()):
-		if not await _step_to(steps[i - 1], steps[i]):
+		# A player walk gives up between two cells when the goal changed or a job started
+		if stop_check.is_valid() and bool(stop_check.call()):
+			ok = false
+			break
+		if not await _step_to(steps[i - 1], steps[i], speed):
 			ok = false
 			break
 	# The walk clip stays on for the whole path, so the legs do not stop at every cell
@@ -674,10 +858,11 @@ func _expand_path(path: Array[Vector3i]) -> Array[Vector3i]:
 		out.append(b)
 	return out
 
-func _step_to(from_cell: Vector3i, to_cell: Vector3i) -> bool:
+func _step_to(from_cell: Vector3i, to_cell: Vector3i, speed := -1.0) -> bool:
 	var level := _level_data()
 	if level == null:
 		return false
+	var walk_speed := speed if speed > 0.0 else move_speed
 	var from := global_position
 	var to := cell_to_world(to_cell)
 	var height_change := to_cell.y != from_cell.y
@@ -690,7 +875,7 @@ func _step_to(from_cell: Vector3i, to_cell: Vector3i) -> bool:
 		_set_climbing(false)
 		_set_walking(true)
 		_turn_to(Vector3(to.x - from.x, 0.0, to.z - from.z))
-	var duration := maxf(0.08, from.distance_to(to) / maxf(job_speed, 0.1))
+	var duration := maxf(0.08, from.distance_to(to) / maxf(walk_speed, 0.1))
 	var tween := create_tween()
 	# A row of cells is one continuous walk: no slow-in/slow-out at every cell edge.
 	if height_change:
@@ -698,7 +883,10 @@ func _step_to(from_cell: Vector3i, to_cell: Vector3i) -> bool:
 	else:
 		tween.set_trans(Tween.TRANS_LINEAR)
 	tween.tween_property(self, "global_position", to, duration)
-	await tween.finished
+	await _await_tween(tween, duration)
+	# A tween that was killed or lost would leave the ant between two cells: land it on
+	# the cell it was walking to, so the walk always carries on from a known spot
+	global_position = to
 	cell = to_cell
 	return true
 
@@ -768,10 +956,21 @@ func _update_climb_pose(delta: float) -> void:
 func _wait(seconds: float) -> void:
 	await get_tree().create_timer(maxf(seconds, 0.0)).timeout
 
+# Waits for a move tween, but never longer than the move itself should take. A tween that
+# is killed or lost never sends "finished", and the ant would then stand between two cells
+# with its walk loop waiting for ever: the legs keep running and every new order waits for
+# a walk that never ends.
+func _await_tween(tween: Tween, seconds: float) -> void:
+	var waited := 0.0
+	while tween.is_valid() and tween.is_running() and waited < seconds + 2.0:
+		await get_tree().process_frame
+		waited += get_process_delta_time()
+
 func _set_action(action: String) -> void:
 	if current_action == action:
 		return
 	current_action = action
+	_update_carry_load()
 	if is_instance_valid(Ants):
 		Ants.set_action(self, current_action)
 
@@ -813,7 +1012,7 @@ func _settle_now() -> void:
 	var here := _cell_now()
 	if not _nav.is_open(level, here) or _nav.has_floor(level, here):
 		return
-	var landing := _nav.fall_landing(level, here, false)
+	var landing := _nav.fall_landing(level, here)
 	if landing == AntNavigation.NO_CELL or landing == here:
 		return
 	await _fall_to(landing)
@@ -821,6 +1020,9 @@ func _settle_now() -> void:
 func _fall_to(landing: Vector3i) -> void:
 	_falling = true
 	stop_walking()
+	# Let the step that is already running finish before the drop starts
+	while _player_walking:
+		await get_tree().process_frame
 	_set_action("")
 	var from := global_position
 	var to := cell_to_world(landing)
@@ -828,7 +1030,8 @@ func _fall_to(landing: Vector3i) -> void:
 	var tween := create_tween()
 	tween.set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
 	tween.tween_property(self, "global_position", to, duration)
-	await tween.finished
+	await _await_tween(tween, duration)
+	global_position = to
 	cell = landing
 	_falling = false
 
@@ -849,7 +1052,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	if not selected:
 		return
-	# A click on the grass sends the selected ant there. Anywhere else lets it go.
+	# A click on the field is a move order for the selected ant. Off the field it lets go.
 	if walk_to_mouse():
 		get_viewport().set_input_as_handled()
 	else:
@@ -1005,6 +1208,7 @@ func apply_ant_data(row: AntData) -> void:
 		return
 	ant_name = row.name
 	current_action = row.current_task
+	_update_carry_load()
 
 # Called by the info panel. An empty name is refused, so an ant is never nameless.
 func set_ant_name(new_name: String) -> void:
@@ -1021,8 +1225,7 @@ func _on_action_requested(ant: Node, action: Resource) -> void:
 		return
 	# The chosen action takes over from walking
 	stop_walking()
-	current_action = str(action.get("label"))
-	Ants.set_action(self, current_action)
+	_set_action(str(action.get("label")))
 	# Picking an action ends the interaction: drop the selection, the ring and the panel
 	deselect()
 
